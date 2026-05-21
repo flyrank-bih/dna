@@ -134,7 +134,7 @@ async function gotoWithRetry(
       return;
     } catch (err) {
       if (i === retries - 1) throw err;
-      await page.waitForTimeout(2000 * (i + 1));
+      await page.waitForTimeout(2000 * (i + 1)).catch(() => {});
     }
   }
 }
@@ -230,7 +230,7 @@ export async function crawlPage(
     });
     // Wait for network to settle — but don't hang on sites with persistent connections
     await page.waitForLoadState("networkidle").catch(() => {});
-    if (wait > 0) await page.waitForTimeout(wait);
+    if (wait > 0) await page.waitForTimeout(wait).catch(() => {});
     await page.evaluate(() => document.fonts.ready).catch(() => {});
 
     // Capture CSS coverage after the page has settled.

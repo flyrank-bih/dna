@@ -76,6 +76,7 @@ function fontLoadingStrategy(
 interface CoreWebVitalOptions {
   width?: number;
   height?: number;
+  channel?: string;
   timeout?: number;
 }
 
@@ -90,11 +91,13 @@ export class PerformanceCueCapture {
     {
       width = 1280,
       height = 800,
+      channel,
       timeout = 30000,
     }: CoreWebVitalOptions = {},
   ) {
     const browser = await launchChromium({
       headless: true,
+      channel,
     });
     try {
       const ctx = await browser.newContext({
@@ -173,7 +176,7 @@ export class PerformanceCueCapture {
       await page.waitForLoadState("networkidle").catch(() => {});
       await page.mouse.move(100, 100);
       await page.mouse.click(100, 100).catch(() => {});
-      await page.waitForTimeout(1200);
+      await page.waitForTimeout(1200).catch(() => {});
 
       const ttfbish = Date.now() - start;
       const vitals = await page.evaluate(() => {

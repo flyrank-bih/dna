@@ -2,7 +2,9 @@
   "name": "@flyrank/dna",
   "description": "The All-In One Brand DNA Identity Extraction Toolbox SDK",
   "author": "admirsaheta",
-  "version": "1.0.20",
+  "url": "https://github.com/flyrank-bih/dna",
+  "license": "MIT",
+  "version": "1.0.22",
   "type": "module",
   "exports": {
     ".": {

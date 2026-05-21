@@ -10,6 +10,7 @@ interface LaunchChromiumOptions {
   headless?: boolean;
   args?: string[];
   maxLaunchAttempts?: number;
+  channel?: string;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -22,10 +23,19 @@ function isRetryableSpawnError(error: unknown): boolean {
   return msg.includes("spawn ETXTBSY") || msg.includes("spawn EBUSY");
 }
 
+const IS_MAC = process.platform === "darwin";
+
 export async function launchChromium(options: LaunchChromiumOptions = {}) {
   const maxAttempts = Math.max(1, options.maxLaunchAttempts ?? 3);
-  const executablePath = await chromium.executablePath(CHROMIUM_PACK_URL);
-  const args = [...(Array.isArray(chromium.args) ? chromium.args : []), ...(options.args ?? [])];
+
+  // On macOS the @sparticuz/chromium binary is a Linux ELF — it cannot run.
+  // Fall back to the Playwright-managed Chromium for local development.
+  const executablePath = IS_MAC
+    ? undefined
+    : await chromium.executablePath(CHROMIUM_PACK_URL);
+  const args = IS_MAC
+    ? (options.args ?? [])
+    : [...(Array.isArray(chromium.args) ? chromium.args : []), ...(options.args ?? [])];
 
   let lastError: unknown;
 
@@ -33,8 +43,9 @@ export async function launchChromium(options: LaunchChromiumOptions = {}) {
     try {
       return await playwrightChromium.launch({
         headless: options.headless ?? true,
-        executablePath,
+        ...(executablePath && { executablePath }),
         args,
+        ...(options.channel && { channel: options.channel }),
       });
     } catch (error) {
       lastError = error;
