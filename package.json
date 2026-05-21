@@ -3,6 +3,18 @@
   "description": "The All-In One Brand DNA Identity Extraction Toolbox SDK",
   "author": "admirsaheta",
   "url": "https://github.com/flyrank-bih/dna",
+  "repository": "https://github.com/flyrank-bih/dna",
+  "keywords": [
+    "dna",
+    "identity",
+    "extraction",
+    "toolbox",
+    "ai-design",
+    "brand-identity",
+    "brand-design",
+    "brand-identity-extraction",
+    "brand-design-extraction"
+  ],
   "license": "MIT",
   "version": "1.0.22",
   "type": "module",
