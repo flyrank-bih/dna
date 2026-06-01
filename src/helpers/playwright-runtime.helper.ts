@@ -2,9 +2,10 @@ import chromium from "@sparticuz/chromium-min";
 import { chromium as playwrightChromium } from "playwright-core";
 
 // Override via CHROMIUM_PACK_URL env var to use a self-hosted or CDN-cached binary.
+const _arch = process.arch === "arm64" ? "arm64" : "x64";
 const CHROMIUM_PACK_URL =
   process.env.CHROMIUM_PACK_URL ??
-  "https://github.com/Sparticuz/chromium/releases/download/v148.0.0/chromium-v148.0.0-pack.tar";
+  `https://github.com/Sparticuz/chromium/releases/download/v148.0.0/chromium-v148.0.0-pack.${_arch}.tar`;
 
 interface LaunchChromiumOptions {
   headless?: boolean;
