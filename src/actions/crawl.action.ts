@@ -215,6 +215,18 @@ export async function crawlPage(
     }
     const page = await context.newPage();
 
+    // Block media and (when not screenshotting) images to reduce open socket
+    // count in serverless environments. Image src/alt/class are still readable
+    // from DOM attributes; naturalWidth/Height will be 0 when blocked.
+    await page.route("**/*", (route) => {
+      const type = route.request().resourceType();
+      if (type === "media" || (!shouldCaptureScreenshots && type === "image")) {
+        route.abort().catch(() => {});
+      } else {
+        route.continue().catch(() => {});
+      }
+    });
+
     // Start CSS coverage for css-health audit. Not supported on all targets —
     // fail gracefully and set empty coverage if the API is unavailable.
     let cssCoverageAvailable = true;
@@ -326,6 +338,14 @@ export async function crawlPage(
         colorScheme: "dark",
       });
       const darkPage = await darkContext.newPage();
+      await darkPage.route("**/*", (route) => {
+        const type = route.request().resourceType();
+        if (type === "media" || type === "image") {
+          route.abort().catch(() => {});
+        } else {
+          route.continue().catch(() => {});
+        }
+      });
       await gotoWithRetry(darkPage, url, {
         waitUntil: "domcontentloaded",
         timeout: 30000,
