@@ -489,6 +489,8 @@ export async function extractDesignLanguage(
       safeExtract(
         extractColors,
         styles as Parameters<typeof extractColors>[0],
+        (rawData.light?.cssVariables || {}) as Record<string, string>,
+        rawData.light?.themeColor || null,
       ) || {
       primary: null,
       secondary: null,
@@ -742,6 +744,8 @@ export async function extractDesignLanguage(
         safeExtract(
           extractColors,
           (rawData.dark.computedStyles || []) as Parameters<typeof extractColors>[0],
+          (rawData.dark.cssVariables || {}) as Record<string, string>,
+          rawData.dark.themeColor || null,
         ) || {
         primary: null,
         secondary: null,
