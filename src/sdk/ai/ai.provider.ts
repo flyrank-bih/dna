@@ -1,10 +1,17 @@
 import { type SdkAiConfig } from "../config";
-import { type AiJsonResult, type AiPromptInput } from "./ai.types";
+import {
+  type AiJsonResult,
+  type AiPromptInput,
+  type AiRuntimeOptions,
+} from "./ai.types";
 import { OpenAiSdkAdapter } from "./openai.adapter";
 
 export interface BrandAiProvider {
   readonly name: string;
-  generateJson<TOutput>(input: AiPromptInput): Promise<AiJsonResult<TOutput>>;
+  generateJson<TOutput>(
+    input: AiPromptInput,
+    runtime?: AiRuntimeOptions,
+  ): Promise<AiJsonResult<TOutput>>;
 }
 
 export function resolveAiProvider(
@@ -17,6 +24,8 @@ export function resolveAiProvider(
     return new OpenAiSdkAdapter({
       apiKey: config.apiKey || process.env.OPENAI_API_KEY || "",
       model: config.model || process.env.VISUAL_DNA_MODEL || "gpt-5.4",
+      fetch: config.fetch,
+      maxRetries: config.maxRetries,
     });
   }
   return null;

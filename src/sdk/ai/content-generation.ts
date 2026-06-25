@@ -1,4 +1,5 @@
 import { type BrandAiProvider } from "./ai.provider";
+import { type AiRuntimeOptions } from "./ai.types";
 
 interface ContentGenerationInput {
   brief?: string;
@@ -43,6 +44,7 @@ export function buildDeterministicBrandContent(
 export async function generateAiBrandContent(
   provider: BrandAiProvider,
   input: ContentGenerationInput,
+  runtime?: AiRuntimeOptions,
 ): Promise<GeneratedBrandContent> {
   const response = await provider.generateJson<GeneratedBrandContent>({
     systemPrompt:
@@ -52,6 +54,6 @@ export async function generateAiBrandContent(
       null,
       2,
     )}`,
-  });
+  }, runtime);
   return response.data;
 }

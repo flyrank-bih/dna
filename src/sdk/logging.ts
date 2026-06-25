@@ -1,3 +1,6 @@
+import type { ExtractionArtifactMetadata } from "./artifacts";
+import type { ExtractionRuntimeMetadata } from "./runtime";
+
 export interface SdkLogger {
   debug?(message: string, payload?: unknown): void;
   info?(message: string, payload?: unknown): void;
@@ -5,9 +8,16 @@ export interface SdkLogger {
   error?(message: string, payload?: unknown): void;
 }
 
+export type SdkRequestLifecycle = "start" | "success" | "error";
+
 export interface SdkLogEvent {
   method: string;
   requestId: string;
+  lifecycle: SdkRequestLifecycle;
+  durationMs?: number;
+  cached?: boolean;
+  runtime?: ExtractionRuntimeMetadata;
+  artifacts?: ExtractionArtifactMetadata;
   payload?: unknown;
 }
 

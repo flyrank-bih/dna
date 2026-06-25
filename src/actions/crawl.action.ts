@@ -5,7 +5,10 @@ import { type ActionHandler } from "./action.protocol";
 import {
   launchChromium,
   playwrightChromium,
+  resolveBrowserRuntimePlan,
 } from "@/helpers/playwright-runtime.helper";
+import type { ExtractFeatureFlags } from "@/sdk/extraction/extract-options";
+import type { BrowserRuntimeMetadata } from "@/sdk/runtime";
 
 const MAX_ELEMENTS = 5000;
 
@@ -95,6 +98,7 @@ interface CrawlPageResult {
   routes?: Array<{ url: string; path: string; computedStylesSample: unknown[] }>;
   pagesAnalyzed: number;
   componentScreenshots: Record<string, { path: string; label: string }>;
+  runtime: BrowserRuntimeMetadata;
 }
 
 export interface CrawlPageOptions {
@@ -120,6 +124,13 @@ export interface CrawlPageOptions {
   platforms?: string[];
   selector?: string;
   wsEndpoint?: string;
+  timeoutMs?: number;
+  serverless?: boolean;
+  features?: ExtractFeatureFlags;
+}
+
+interface ExtractPageDataOptions {
+  assetHeavy?: boolean;
 }
 
 async function gotoWithRetry(
@@ -137,6 +148,11 @@ async function gotoWithRetry(
       await page.waitForTimeout(2000 * (i + 1)).catch(() => {});
     }
   }
+}
+
+function applyPageTimeouts(page: Page, timeoutMs: number): void {
+  page.setDefaultNavigationTimeout(timeoutMs);
+  page.setDefaultTimeout(timeoutMs);
 }
 
 export async function crawlPage(
@@ -164,10 +180,14 @@ export async function crawlPage(
     pages = 0,
     selector,
     wsEndpoint, // Remote browser (e.g. Browserless). When set, skips local launch.
+    timeoutMs,
+    serverless,
+    features,
   } = options;
   const shouldCaptureScreenshots = screenshots || screenshot;
   const shouldDeepInteract = deepInteract || interact || interactions;
   const normalizedDepth = pages > 0 ? pages : depth;
+  const shouldCollectAssetHeavyData = features?.assetHeavy ?? true;
 
   const launchArgs = [
     ...(browserArgs || []),
@@ -178,20 +198,20 @@ export async function crawlPage(
   if (insecure) {
     launchArgs.push("--ignore-certificate-errors", "--ignore-ssl-errors");
   }
+  const runtimePlan = resolveBrowserRuntimePlan({
+    browserArgs: launchArgs,
+    wsEndpoint,
+    timeoutMs,
+    serverless,
+    headless: true,
+  });
 
-  // Prefer remote browser when wsEndpoint is provided (Browserless v2 / any
-  // Playwright-protocol WSS). Skips the @sparticuz/chromium 150MB cold-start
-  // tax on Vercel Functions entirely.
-  const usingRemote = !!wsEndpoint;
-  // Browserless v2 speaks CDP at the root endpoint — connectOverCDP works
-  // across Browserless and any other CDP-compatible service. connect() would
-  // require Playwright's protocol on a path like /playwright/chromium.
-  const browser = usingRemote
-    ? await playwrightChromium.connectOverCDP(wsEndpoint, { timeout: 30000 })
-    : await launchChromium({
-        headless: true,
-        args: launchArgs,
-      });
+  const browser = runtimePlan.connectOptions
+    ? await playwrightChromium.connectOverCDP(
+        runtimePlan.connectOptions.wsEndpoint,
+        { timeout: runtimePlan.connectOptions.timeout },
+      )
+    : await launchChromium(runtimePlan.launchOptions);
   try {
     const context = await browser.newContext({
       viewport: { width, height },
@@ -214,6 +234,7 @@ export async function crawlPage(
       );
     }
     const page = await context.newPage();
+    applyPageTimeouts(page, runtimePlan.metadata.timeoutMs);
 
     // Block media and (when not screenshotting) images to reduce open socket
     // count in serverless environments. Image src/alt/class are still readable
@@ -238,7 +259,7 @@ export async function crawlPage(
 
     await gotoWithRetry(page, url, {
       waitUntil: "domcontentloaded",
-      timeout: 30000,
+      timeout: runtimePlan.metadata.timeoutMs,
     });
     // Wait for network to settle — but don't hang on sites with persistent connections
     await page.waitForLoadState("networkidle").catch(() => {});
@@ -274,7 +295,9 @@ export async function crawlPage(
       interactState = await runInteractionPass(page).catch(() => null);
     }
 
-    const lightData = await extractPageData(page, ignore, selector);
+    const lightData = await extractPageData(page, ignore, selector, {
+      assetHeavy: shouldCollectAssetHeavyData,
+    });
     lightData.cssCoverage = cssCoverage;
     if (interactState) lightData.interactState = interactState;
 
@@ -304,11 +327,13 @@ export async function crawlPage(
         try {
           await gotoWithRetry(page, link, {
             waitUntil: "domcontentloaded",
-            timeout: 20000,
+            timeout: runtimePlan.metadata.timeoutMs,
           });
           await page.waitForLoadState("networkidle").catch(() => {});
           await page.evaluate(() => document.fonts.ready).catch(() => {});
-          const pageData = await extractPageData(page);
+          const pageData = await extractPageData(page, [], null, {
+            assetHeavy: shouldCollectAssetHeavyData,
+          });
           additionalPages.push({ url: link, data: pageData });
           try {
             const u = new URL(link as string);
@@ -338,6 +363,7 @@ export async function crawlPage(
         colorScheme: "dark",
       });
       const darkPage = await darkContext.newPage();
+      applyPageTimeouts(darkPage, runtimePlan.metadata.timeoutMs);
       await darkPage.route("**/*", (route) => {
         const type = route.request().resourceType();
         if (type === "media" || type === "image") {
@@ -348,11 +374,13 @@ export async function crawlPage(
       });
       await gotoWithRetry(darkPage, url, {
         waitUntil: "domcontentloaded",
-        timeout: 30000,
+        timeout: runtimePlan.metadata.timeoutMs,
       });
       await darkPage.waitForLoadState("networkidle").catch(() => {});
       await darkPage.evaluate(() => document.fonts.ready).catch(() => {});
-      darkData = await extractPageData(darkPage);
+      darkData = await extractPageData(darkPage, [], null, {
+        assetHeavy: shouldCollectAssetHeavyData,
+      });
       await darkContext.close();
     } else {
       await context.close();
@@ -388,6 +416,7 @@ export async function crawlPage(
       routes: routes.length > 0 ? routes : undefined,
       pagesAnalyzed: 1 + additionalPages.length,
       componentScreenshots,
+      runtime: runtimePlan.metadata,
     };
   } finally {
     await browser.close();
@@ -697,9 +726,10 @@ async function extractPageData(
   page: Page,
   ignoreSelectors: string[] = [],
   scopeSelector: string | null = null,
+  options: ExtractPageDataOptions = {},
 ): Promise<ExtractedPageData> {
   const data = await page.evaluate(
-    ({ maxElements, ignoreSelectors, scopeSelector }) => {
+    ({ maxElements, ignoreSelectors, scopeSelector, assetHeavy }) => {
       // Remove ignored elements before extraction
       if (ignoreSelectors && ignoreSelectors.length > 0) {
         for (const sel of ignoreSelectors) {
@@ -1306,157 +1336,165 @@ async function extractPageData(
         }
       }
 
-      // Font data
-      results.fontData = {
-        fontFaces: [],
-        googleFontsLinks: [],
-        stylesheetLinks: [],
-        documentFonts: [],
-      };
-      try {
-        for (const sheet of document.styleSheets) {
-          try {
-            for (const rule of sheet.cssRules) {
-              if (rule instanceof CSSFontFaceRule) {
-                results.fontData.fontFaces.push({
-                  family: rule.style
-                    .getPropertyValue("font-family")
-                    .replace(/['"]/g, ""),
-                  style: rule.style.getPropertyValue("font-style") || "normal",
-                  weight: rule.style.getPropertyValue("font-weight") || "400",
-                  src: rule.style.getPropertyValue("src") || "",
-                });
+      if (assetHeavy) {
+        // Asset-heavy extraction is optional in serverless flows.
+        results.fontData = {
+          fontFaces: [],
+          googleFontsLinks: [],
+          stylesheetLinks: [],
+          documentFonts: [],
+        };
+        try {
+          for (const sheet of document.styleSheets) {
+            try {
+              for (const rule of sheet.cssRules) {
+                if (rule instanceof CSSFontFaceRule) {
+                  results.fontData.fontFaces.push({
+                    family: rule.style
+                      .getPropertyValue("font-family")
+                      .replace(/['"]/g, ""),
+                    style: rule.style.getPropertyValue("font-style") || "normal",
+                    weight: rule.style.getPropertyValue("font-weight") || "400",
+                    src: rule.style.getPropertyValue("src") || "",
+                  });
+                }
               }
+            } catch {
+              /* cross-origin — already tracked */
             }
-          } catch {
-            /* cross-origin — already tracked */
+          }
+        } catch {
+          /* ignore */
+        }
+        for (const link of document.querySelectorAll(
+          'link[href*="fonts.googleapis.com"], link[href*="fonts.gstatic.com"], link[rel="preload"][as="font"], link[rel="stylesheet"][href*="font"]',
+        )) {
+          const href = (link as HTMLLinkElement).href;
+          results.fontData.stylesheetLinks?.push(href);
+          if (href.includes("fonts.googleapis.com")) {
+            results.fontData.googleFontsLinks.push(href);
           }
         }
-      } catch {
-        /* ignore */
-      }
-      for (const link of document.querySelectorAll(
-        'link[href*="fonts.googleapis.com"], link[href*="fonts.gstatic.com"], link[rel="preload"][as="font"], link[rel="stylesheet"][href*="font"]',
-      )) {
-        const href = (link as HTMLLinkElement).href;
-        results.fontData.stylesheetLinks?.push(href);
-        if (href.includes("fonts.googleapis.com")) {
-          results.fontData.googleFontsLinks.push(href);
+        for (const font of document.fonts) {
+          results.fontData.documentFonts.push({
+            family: font.family.replace(/['"]/g, ""),
+            style: font.style,
+            weight: font.weight,
+            status: font.status,
+          });
         }
-      }
-      for (const font of document.fonts) {
-        results.fontData.documentFonts.push({
-          family: font.family.replace(/['"]/g, ""),
-          style: font.style,
-          weight: font.weight,
-          status: font.status,
-        });
-      }
 
-      // v10.3 — favicons, manifest, JSON-LD.
-      results.favicons = Array.from(
-        document.querySelectorAll(
-          'link[rel~="icon"], link[rel="shortcut icon"], link[rel="apple-touch-icon"]',
-        ),
-      )
-        .slice(0, 10)
-        .map((l) => ({
-          rel: l.getAttribute("rel"),
-          href: (l as HTMLLinkElement).href,
-          sizes: l.getAttribute("sizes") || "",
-          type: l.getAttribute("type") || "",
-        }));
-      const manifestLink = document.querySelector('link[rel="manifest"]');
-      results.manifest = manifestLink ? (manifestLink as HTMLLinkElement).href : null;
-      const themeColorMeta = document.querySelector('meta[name="theme-color"]');
-      results.themeColor = themeColorMeta
-        ? themeColorMeta.getAttribute("content")
-        : null;
-      results.jsonLd = Array.from(
-        document.querySelectorAll('script[type="application/ld+json"]'),
-      )
-        .slice(0, 12)
-        .map((s) => s.textContent || "")
-        .filter(Boolean);
+        // v10.3 — favicons, manifest, JSON-LD.
+        results.favicons = Array.from(
+          document.querySelectorAll(
+            'link[rel~="icon"], link[rel="shortcut icon"], link[rel="apple-touch-icon"]',
+          ),
+        )
+          .slice(0, 10)
+          .map((l) => ({
+            rel: l.getAttribute("rel"),
+            href: (l as HTMLLinkElement).href,
+            sizes: l.getAttribute("sizes") || "",
+            type: l.getAttribute("type") || "",
+          }));
+        const manifestLink = document.querySelector('link[rel="manifest"]');
+        results.manifest = manifestLink
+          ? (manifestLink as HTMLLinkElement).href
+          : null;
+        const themeColorMeta = document.querySelector('meta[name="theme-color"]');
+        results.themeColor = themeColorMeta
+          ? themeColorMeta.getAttribute("content")
+          : null;
+        results.jsonLd = Array.from(
+          document.querySelectorAll('script[type="application/ld+json"]'),
+        )
+          .slice(0, 12)
+          .map((s) => s.textContent || "")
+          .filter(Boolean);
 
-      results.logos = Array.from(
-        document.querySelectorAll(
-          'header a img, nav a img, [class*="logo"] img, [class*="brand"] img, header svg, nav svg, [class*="logo"] svg',
-        ),
-      )
-        .slice(0, 12)
-        .map((node) => {
-          const element = node as HTMLElement;
-          const anchor = element.closest("a");
-          const rect = element.getBoundingClientRect();
-          const img = node as HTMLImageElement;
-          const rawSrc = "src" in img ? img.currentSrc || img.src || "" : "";
-          const formatMatch = rawSrc.match(/\.([a-z0-9]+)(?:[?#]|$)/i);
-          const sourceType: "image" | "svg" | "inline" =
-            node.tagName.toLowerCase() === "img"
-              ? "image"
-              : node.tagName.toLowerCase() === "svg" && rawSrc
-                ? "svg"
-                : "inline";
-          return {
-            src: rawSrc,
-            href: anchor instanceof HTMLAnchorElement ? anchor.href : "",
-            alt: "alt" in img ? img.alt || "" : "",
-            text: (anchor?.textContent || element.getAttribute("aria-label") || "").trim(),
-            kind: node.tagName.toLowerCase(),
-            format: formatMatch?.[1]?.toLowerCase() || (node.tagName.toLowerCase() === "svg" ? "svg" : "unknown"),
-            sourceType,
-            inHeader: Boolean(element.closest("header, nav")),
+        results.logos = Array.from(
+          document.querySelectorAll(
+            'header a img, nav a img, [class*="logo"] img, [class*="brand"] img, header svg, nav svg, [class*="logo"] svg',
+          ),
+        )
+          .slice(0, 12)
+          .map((node) => {
+            const element = node as HTMLElement;
+            const anchor = element.closest("a");
+            const rect = element.getBoundingClientRect();
+            const img = node as HTMLImageElement;
+            const rawSrc = "src" in img ? img.currentSrc || img.src || "" : "";
+            const formatMatch = rawSrc.match(/\.([a-z0-9]+)(?:[?#]|$)/i);
+            const sourceType: "image" | "svg" | "inline" =
+              node.tagName.toLowerCase() === "img"
+                ? "image"
+                : node.tagName.toLowerCase() === "svg" && rawSrc
+                  ? "svg"
+                  : "inline";
+            return {
+              src: rawSrc,
+              href: anchor instanceof HTMLAnchorElement ? anchor.href : "",
+              alt: "alt" in img ? img.alt || "" : "",
+              text: (anchor?.textContent || element.getAttribute("aria-label") || "").trim(),
+              kind: node.tagName.toLowerCase(),
+              format:
+                formatMatch?.[1]?.toLowerCase() ||
+                (node.tagName.toLowerCase() === "svg" ? "svg" : "unknown"),
+              sourceType,
+              inHeader: Boolean(element.closest("header, nav")),
+              width: rect.width,
+              height: rect.height,
+            };
+          })
+          .filter(
+            (entry) =>
+              Boolean(entry.src || entry.text) &&
+              entry.width >= 12 &&
+              entry.height >= 12,
+          );
+
+        // Image data
+        results.images = [];
+        for (const img of document.querySelectorAll(
+          'img, picture img, [role="img"]',
+        )) {
+          const rect = img.getBoundingClientRect();
+          if (rect.width < 5 || rect.height < 5) continue;
+          const cs = getComputedStyle(img);
+          const imageElement = img as HTMLImageElement;
+          const src = imageElement.currentSrc || imageElement.src || "";
+          const timingEntry = src
+            ? performance
+                .getEntriesByName(src)
+                .find((entry) => entry.entryType === "resource")
+            : null;
+          const resourceTiming =
+            timingEntry && "transferSize" in timingEntry
+              ? (timingEntry as PerformanceResourceTiming)
+              : null;
+          const formatMatch = src.match(/\.([a-z0-9]+)(?:[?#]|$)/i);
+          results.images.push({
+            tag: img.tagName.toLowerCase(),
+            src,
+            alt: imageElement.alt || img.getAttribute("aria-label") || "",
             width: rect.width,
             height: rect.height,
-          };
-        })
-        .filter(
-          (entry) =>
-            Boolean(entry.src || entry.text) && entry.width >= 12 && entry.height >= 12,
-        );
-
-      // Image data
-      results.images = [];
-      for (const img of document.querySelectorAll(
-        'img, picture img, [role="img"]',
-      )) {
-        const rect = img.getBoundingClientRect();
-        if (rect.width < 5 || rect.height < 5) continue;
-        const cs = getComputedStyle(img);
-        const imageElement = img as HTMLImageElement;
-        const src = imageElement.currentSrc || imageElement.src || "";
-        const timingEntry = src
-          ? performance
-              .getEntriesByName(src)
-              .find((entry) => entry.entryType === "resource")
-          : null;
-        const resourceTiming =
-          timingEntry && "transferSize" in timingEntry
-            ? (timingEntry as PerformanceResourceTiming)
-            : null;
-        const formatMatch = src.match(/\.([a-z0-9]+)(?:[?#]|$)/i);
-        results.images.push({
-          tag: img.tagName.toLowerCase(),
-          src,
-          alt: imageElement.alt || img.getAttribute("aria-label") || "",
-          width: rect.width,
-          height: rect.height,
-          naturalWidth: imageElement.naturalWidth || 0,
-          naturalHeight: imageElement.naturalHeight || 0,
-          format: formatMatch?.[1]?.toLowerCase() || "unknown",
-          loading: imageElement.loading || "",
-          transferSize: resourceTiming?.transferSize ?? null,
-          encodedBodySize: resourceTiming?.encodedBodySize ?? null,
-          decodedBodySize: resourceTiming?.decodedBodySize ?? null,
-          objectFit: cs.objectFit,
-          objectPosition: cs.objectPosition,
-          borderRadius: cs.borderRadius,
-          filter: cs.filter,
-          opacity: cs.opacity,
-          aspectRatio: cs.aspectRatio,
-          classList: Array.from(img.classList).join(" "),
-        });
+            naturalWidth: imageElement.naturalWidth || 0,
+            naturalHeight: imageElement.naturalHeight || 0,
+            format: formatMatch?.[1]?.toLowerCase() || "unknown",
+            loading: imageElement.loading || "",
+            transferSize: resourceTiming?.transferSize ?? null,
+            encodedBodySize: resourceTiming?.encodedBodySize ?? null,
+            decodedBodySize: resourceTiming?.decodedBodySize ?? null,
+            objectFit: cs.objectFit,
+            objectPosition: cs.objectPosition,
+            borderRadius: cs.borderRadius,
+            filter: cs.filter,
+            opacity: cs.opacity,
+            aspectRatio: cs.aspectRatio,
+            classList: Array.from(img.classList).join(" "),
+          });
+        }
       }
 
       return results;
@@ -1465,6 +1503,7 @@ async function extractPageData(
       maxElements: MAX_ELEMENTS,
       ignoreSelectors: ignoreSelectors || [],
       scopeSelector: scopeSelector || null,
+      assetHeavy: options.assetHeavy ?? true,
     },
   );
 

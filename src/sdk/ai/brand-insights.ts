@@ -1,4 +1,5 @@
 import { type BrandAiProvider } from "./ai.provider";
+import { type AiRuntimeOptions } from "./ai.types";
 
 export interface BrandInsightInput {
   colors?: unknown;
@@ -160,6 +161,7 @@ export function buildDeterministicBrandInsights(
 export async function generateAiBrandInsights(
   provider: BrandAiProvider,
   input: BrandInsightInput,
+  runtime?: AiRuntimeOptions,
 ): Promise<BrandAiInsightsResult> {
   const response = await provider.generateJson<BrandAiInsightsResult>({
     systemPrompt:
@@ -167,7 +169,7 @@ export async function generateAiBrandInsights(
     userPrompt: `Generate AI brand scaling insights from this extracted brand context:\n${summarize(
       input,
     )}`,
-  });
+  }, runtime);
   return {
     ...response.data,
     provider: response.usage?.model || provider.name,

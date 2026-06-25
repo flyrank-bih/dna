@@ -3,6 +3,11 @@ import {
   extractDesignPaletteSlice,
   extractFontFamiliesSlice,
 } from "@/sdk/modular-extraction";
+import type {
+  ExtractionArtifactMetadata,
+  ExtractionArtifactsPayload,
+} from "@/sdk/artifacts";
+import type { ExtractionRuntimeMetadata } from "@/sdk/runtime";
 
 export type ExtractMode =
   | "standard"
@@ -28,6 +33,9 @@ interface DesignLike {
     timestamp?: string;
     elementCount?: number;
     pagesAnalyzed?: number;
+    cached?: boolean;
+    runtime?: ExtractionRuntimeMetadata;
+    artifacts?: ExtractionArtifactMetadata;
   };
   colors?: {
     primary?: { hex?: string };
@@ -95,7 +103,11 @@ interface ModeBase<TMode extends Exclude<ExtractMode, "standard">> {
     extractedAt: string;
     elementCount: number;
     pagesAnalyzed: number;
+    cached?: boolean;
+    runtime?: ExtractionRuntimeMetadata;
+    artifacts?: ExtractionArtifactMetadata;
   };
+  artifacts?: ExtractionArtifactsPayload;
 }
 
 export interface OverviewModeResult extends ModeBase<"overview"> {
@@ -299,6 +311,9 @@ function toMeta(
     extractedAt: meta.timestamp || new Date().toISOString(),
     elementCount: meta.elementCount || 0,
     pagesAnalyzed: meta.pagesAnalyzed || 1,
+    cached: meta.cached,
+    runtime: meta.runtime,
+    artifacts: meta.artifacts,
   };
 }
 

@@ -1,7 +1,11 @@
 import { ensureValue, FlyDesignSdkError } from "../errors";
-import { type AiJsonResult, type AiPromptInput } from "./ai.types";
+import {
+  type AiJsonResult,
+  type AiPromptInput,
+  type AiRuntimeOptions,
+} from "./ai.types";
 
-interface OpenAiAdapterConfig {
+interface OpenAiAdapterConfig extends AiRuntimeOptions {
   apiKey: string;
   model: string;
 }
@@ -18,6 +22,13 @@ interface OpenAiResponsesResponse {
     output_tokens?: number;
     total_tokens?: number;
   };
+}
+
+function normalizeMaxRetries(maxRetries?: number): number | undefined {
+  if (typeof maxRetries !== "number" || !Number.isFinite(maxRetries)) {
+    return undefined;
+  }
+  return Math.max(0, Math.floor(maxRetries));
 }
 
 function parseJsonPayload<TOutput>(payload: string): TOutput {
@@ -47,6 +58,7 @@ export class OpenAiSdkAdapter {
 
   async generateJson<TOutput>(
     input: AiPromptInput,
+    runtime: AiRuntimeOptions = {},
   ): Promise<AiJsonResult<TOutput>> {
     ensureValue(this.config.apiKey, {
       code: "provider_unavailable",
@@ -55,15 +67,26 @@ export class OpenAiSdkAdapter {
     });
 
     const module = (await import("openai")) as {
-      default: new (config: { apiKey: string }) => {
+      default: new (config: {
+        apiKey: string;
+        fetch?: typeof fetch;
+        maxRetries?: number;
+      }) => {
         responses: {
           create(params: unknown): Promise<OpenAiResponsesResponse>;
         };
       };
     };
 
+    const fetchImpl = runtime.fetch ?? this.config.fetch;
+    const maxRetries =
+      normalizeMaxRetries(runtime.maxRetries) ??
+      normalizeMaxRetries(this.config.maxRetries);
+
     const client = new module.default({
       apiKey: this.config.apiKey,
+      fetch: fetchImpl,
+      maxRetries,
     });
 
     const response = await client.responses.create({

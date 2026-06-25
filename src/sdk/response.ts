@@ -1,5 +1,7 @@
 import { randomUUID } from "crypto";
+import type { ExtractionArtifactMetadata } from "./artifacts";
 import { type SdkError } from "./errors";
+import type { ExtractionRuntimeMetadata } from "./runtime";
 
 export interface SdkResponseMeta {
   requestId: string;
@@ -9,6 +11,8 @@ export interface SdkResponseMeta {
   source: string;
   cached?: boolean;
   usage?: Record<string, number | string | boolean | null>;
+  runtime?: ExtractionRuntimeMetadata;
+  artifacts?: ExtractionArtifactMetadata;
 }
 
 export interface SdkSuccessResponse<TData> {
@@ -34,6 +38,8 @@ export interface ResponseMetaInit {
   source: string;
   cached?: boolean;
   usage?: Record<string, number | string | boolean | null>;
+  runtime?: ExtractionRuntimeMetadata;
+  artifacts?: ExtractionArtifactMetadata;
 }
 
 export function createResponseMeta(init: ResponseMetaInit): SdkResponseMeta {
@@ -45,6 +51,8 @@ export function createResponseMeta(init: ResponseMetaInit): SdkResponseMeta {
     source: init.source,
     cached: init.cached,
     usage: init.usage,
+    runtime: init.runtime,
+    artifacts: init.artifacts,
   };
 }
 

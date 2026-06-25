@@ -1,6 +1,6 @@
 import { crawlPage } from "./actions/crawl.action";
 import { mkdirSync, writeFileSync } from "fs";
-import { join } from "path";
+import { dirname, resolve } from "path";
 import { extractComponentAnatomy } from "./cues/anatomy.cue";
 import { extractArtDirection } from "./cues/art-direction.cue";
 import { extractAnimations } from "./cues/animation.cue";
@@ -49,6 +49,7 @@ import { extractZIndex } from "./cues/zindex.cue";
 import { remediateFailingPairs } from "./helpers/a11y.helpers";
 import { extractAccessibility } from "./helpers/accessibility.helpers";
 import { nameFromUrl } from "./helpers/general.helpers";
+import { resolveBrowserRuntimePlan } from "./helpers/playwright-runtime.helper";
 import { formatTokens } from "./helpers/token-formatter.helper";
 import { buildPromptPack } from "./generators/prompt.generator";
 import { formatMarkdown } from "./formatters/markdown.formatter";
@@ -59,6 +60,10 @@ import {
   analyzeVisualSystemAudit,
 } from "./sdk/brand-audit";
 import { resolveAiProvider } from "./sdk/ai/ai.provider";
+import {
+  type AiExecutionMode,
+  type AiRuntimeOptions,
+} from "./sdk/ai/ai.types";
 import {
   buildDeterministicBrandInsights,
   generateAiBrandInsights,
@@ -98,9 +103,24 @@ import {
 } from "./sdk/modular-extraction";
 import {
   normalizeSdkConfig,
+  type SdkAiConfig,
   type SdkInitInput,
 } from "./sdk/config";
-import { mergeExtractOptions } from "./sdk/extraction/extract-options";
+import {
+  resolveArtifactDelivery,
+  toExtractionArtifactMetadata,
+  type ExtractionArtifactMetadata,
+  type ExtractionArtifactFile,
+  type ExtractionArtifactsPayload,
+} from "./sdk/artifacts";
+import {
+  mergeExtractOptions,
+  type ExtractArtifactMode,
+  type ExtractFeatureFlags,
+  type ExtractPlatform,
+  type ExtractProfile,
+  resolveExtractFeatureGates,
+} from "./sdk/extraction/extract-options";
 import { ensureValue } from "./sdk/errors";
 import {
   buildMonitorAlerts,
@@ -121,6 +141,10 @@ import {
   type ExtractMode,
   type ModeExtractResult,
 } from "./modes/design-language.mode";
+import type {
+  BrowserRuntimeMetadata,
+  ExtractionRuntimeMetadata,
+} from "./sdk/runtime";
 
 export interface ExtractDesignLanguageOptions {
   ignore?: string[];
@@ -132,19 +156,31 @@ export interface ExtractDesignLanguageOptions {
   screenshots?: boolean;
   outputDir?: string;
   emitFiles?: boolean;
-  platforms?: Array<
-    "web" | "ios" | "android" | "flutter" | "wordpress" | "all"
-  >;
+  platforms?: ExtractPlatform[];
   mode?: ExtractMode;
+  wsEndpoint?: string;
+  browserArgs?: string[];
+  serverless?: boolean;
+  artifactMode?: ExtractArtifactMode;
+  timeoutMs?: number;
+  profile?: ExtractProfile;
+  features?: ExtractFeatureFlags;
   aiInsights?:
     | boolean
     | {
         areas?: Array<
           "layout" | "palette" | "typography" | "voice" | "brand-scaling"
         >;
+        ai?: AiMethodToggle;
       };
   [key: string]: unknown;
 }
+
+export interface AiMethodRuntimeOptions extends AiRuntimeOptions {
+  enabled?: boolean;
+}
+
+export type AiMethodToggle = boolean | AiMethodRuntimeOptions;
 
 interface CrawlerRoute {
   url: string;
@@ -185,6 +221,7 @@ interface CrawlResult {
   interactState?: unknown;
   componentScreenshots?: Record<string, unknown>;
   routes?: CrawlerRoute[];
+  runtime?: BrowserRuntimeMetadata;
 }
 
 interface BrandIdentityCueInput {
@@ -371,6 +408,9 @@ export interface DesignLanguageResult {
     timestamp: string;
     elementCount: number;
     pagesAnalyzed: number;
+    cached?: boolean;
+    runtime?: ExtractionRuntimeMetadata;
+    artifacts?: ExtractionArtifactMetadata;
   };
   colors: unknown;
   typography: unknown;
@@ -423,6 +463,7 @@ export interface DesignLanguageResult {
   platforms?: string[];
   multiPage?: unknown;
   warnings: string[];
+  artifacts?: ExtractionArtifactsPayload;
   darkMode?: { colors: unknown; variables: Record<string, unknown> };
   _raw?: CrawlResult;
   routes?: Array<{ url: string; path?: string; tokens: unknown }>;
@@ -448,13 +489,15 @@ export async function extractDesignLanguage(
 ): Promise<DesignLanguageResult> {
   const normalizedPages =
     typeof options.pages === "number" && options.pages > 0 ? options.pages : 0;
-  const normalizedResponsive = Boolean(options.responsive);
   const normalizedInteract =
     Boolean(options.interact) || Boolean(options.deepInteract);
-  const normalizedScreenshots =
-    typeof options.screenshot === "boolean"
-      ? options.screenshot
-      : Boolean(options.screenshots);
+  const featureGates = resolveExtractFeatureGates({
+    responsive: options.responsive,
+    screenshot: options.screenshot,
+    screenshots: options.screenshots,
+    dark: (options as { dark?: boolean }).dark,
+    features: options.features,
+  });
   const normalizedPlatforms =
     options.platforms && options.platforms.includes("all")
       ? ["web", "ios", "android", "flutter", "wordpress"]
@@ -464,18 +507,35 @@ export async function extractDesignLanguage(
     ...options,
     depth: normalizedPages,
     pages: normalizedPages,
-    responsive: normalizedResponsive,
+    dark: featureGates.dark,
+    responsive: featureGates.responsive,
     interact: normalizedInteract,
     deepInteract: normalizedInteract,
-    screenshots: normalizedScreenshots,
-    screenshot: normalizedScreenshots,
+    screenshots: featureGates.screenshots,
+    screenshot: featureGates.screenshots,
     platforms: normalizedPlatforms,
     ignore: options.ignore,
+    features: featureGates,
     outDir:
       typeof options.outputDir === "string" ? options.outputDir : undefined,
   })) as CrawlResult;
   const styles = rawData.light?.computedStyles || [];
   const warnings: string[] = [];
+  const artifactDelivery = resolveArtifactDelivery({
+    artifactMode: options.artifactMode,
+    emitFiles: options.emitFiles,
+  });
+  const runtime: ExtractionRuntimeMetadata | undefined = rawData.runtime
+    ? {
+        ...rawData.runtime,
+        artifactMode: artifactDelivery.artifactMode,
+        profile: options.profile,
+      }
+    : undefined;
+  const artifacts = toExtractionArtifactMetadata(artifactDelivery, {
+    outputDir:
+      typeof options.outputDir === "string" ? options.outputDir : ".flydesign",
+  });
 
   const design: DesignLanguageResult = {
     meta: {
@@ -484,6 +544,9 @@ export async function extractDesignLanguage(
       timestamp: new Date().toISOString(),
       elementCount: styles.length,
       pagesAnalyzed: rawData.pagesAnalyzed || 1,
+      cached: false,
+      runtime,
+      artifacts,
     },
     colors:
       safeExtract(
@@ -1056,7 +1119,7 @@ export async function extractDesignLanguage(
     ) || null;
   if (design.score === null) warnings.push("scoring failed");
 
-  if (normalizedResponsive) {
+  if (featureGates.responsive) {
     design.responsive = await captureResponsive(url, {
       wait: typeof options.wait === "number" ? options.wait : 0,
     }).catch(() => null);
@@ -1117,7 +1180,17 @@ export interface TechStackExtractOptions extends ExtractDesignLanguageOptions {
 
 export interface AiInsightsExtractOptions extends ExtractDesignLanguageOptions {
   benchmark?: unknown;
-  ai?: boolean;
+  ai?: AiMethodToggle;
+}
+
+export interface SuggestEnhancementsOptions {
+  benchmark?: unknown;
+  ai?: AiMethodToggle;
+}
+
+export interface GenerateBrandContentOptions {
+  benchmark?: unknown;
+  ai?: AiMethodToggle;
 }
 
 export interface ScreenshotExtractMethodOptions
@@ -1184,11 +1257,11 @@ export interface FlyDesignClient {
   ) => Promise<SdkResponse<unknown>>;
   suggestEnhancements: (
     input: string | DesignLanguageResult | ModeExtractResult,
-    options?: { benchmark?: unknown; ai?: boolean },
+    options?: SuggestEnhancementsOptions,
   ) => Promise<SdkResponse<unknown>>;
   generateBrandContent: (
     input: string | DesignLanguageResult | ModeExtractResult | { brief?: string },
-    options?: { benchmark?: unknown; ai?: boolean },
+    options?: GenerateBrandContentOptions,
   ) => Promise<SdkResponse<unknown>>;
   analyzeAssets: (
     input: string | DesignLanguageResult | ModeExtractResult,
@@ -1289,6 +1362,51 @@ function cloneDesign(design: DesignLanguageResult): DesignLanguageResult {
   return JSON.parse(JSON.stringify(design)) as DesignLanguageResult;
 }
 
+interface ResolvedAiExecution {
+  requested: boolean;
+  mode: AiExecutionMode;
+  fetch?: typeof fetch;
+  maxRetries?: number;
+}
+
+function isAiMethodRuntimeOptions(value: AiMethodToggle | undefined): value is AiMethodRuntimeOptions {
+  return typeof value === "object" && value !== null;
+}
+
+function resolveAiExecution(
+  defaults: SdkAiConfig,
+  request: AiMethodToggle | undefined,
+  fallbackRequested = false,
+): ResolvedAiExecution {
+  if (typeof request === "boolean") {
+    return {
+      requested: request,
+      mode: defaults.mode || "inline",
+      fetch: defaults.fetch,
+      maxRetries: defaults.maxRetries,
+    };
+  }
+
+  if (isAiMethodRuntimeOptions(request)) {
+    return {
+      requested: request.enabled ?? true,
+      mode: request.mode || defaults.mode || "inline",
+      fetch: request.fetch ?? defaults.fetch,
+      maxRetries:
+        typeof request.maxRetries === "number"
+          ? request.maxRetries
+          : defaults.maxRetries,
+    };
+  }
+
+  return {
+    requested: fallbackRequested,
+    mode: defaults.mode || "inline",
+    fetch: defaults.fetch,
+    maxRetries: defaults.maxRetries,
+  };
+}
+
 function remixDesign(
   design: DesignLanguageResult,
   options: RemixOptions = {},
@@ -1329,6 +1447,10 @@ function ensureDir(path: string): void {
 
 function writeTextFile(filePath: string, content: string): void {
   writeFileSync(filePath, content, "utf-8");
+}
+
+interface BuiltExtractionArtifactFile extends ExtractionArtifactFile {
+  warningLabel?: string;
 }
 
 function flattenObject(
@@ -1408,88 +1530,151 @@ function buildRouteReconciliation(
   };
 }
 
-function persistExtractionArtifacts(
+function createArtifactFile(
+  outputDir: string,
+  relativePath: string,
+  content: string,
+  mediaType: ExtractionArtifactFile["mediaType"],
+  warningLabel?: string,
+): BuiltExtractionArtifactFile {
+  const segments = relativePath.split("/");
+  return {
+    fileName: segments[segments.length - 1] || relativePath,
+    relativePath,
+    absolutePath: resolve(outputDir, relativePath),
+    mediaType,
+    content,
+    warningLabel,
+  };
+}
+
+function buildExtractionArtifacts(
   design: DesignLanguageResult,
   modeResult: DesignLanguageResult | ModeExtractResult,
-  opts: { outputDir: string; mode: ExtractMode; pages: number },
-): void {
+  opts: { outputDir: string; pages: number },
+): BuiltExtractionArtifactFile[] {
   const outputDir = opts.outputDir || ".flydesign";
-  ensureDir(outputDir);
   const prefix = nameFromUrl(design.meta.url);
-
-  const designLanguagePath = join(outputDir, `${prefix}-design-language.md`);
-  try {
-    writeTextFile(
-      designLanguagePath,
+  const files: BuiltExtractionArtifactFile[] = [
+    createArtifactFile(
+      outputDir,
+      `${prefix}-design-language.md`,
       formatMarkdown(design as Parameters<typeof formatMarkdown>[0]),
-    );
-  } catch (error) {
-    design.warnings.push(
-      `artifact emission failed for ${prefix}-design-language.md: ${error instanceof Error ? error.message : "Unknown error"}`,
-    );
-  }
-
-  const compactDesignPath = join(outputDir, `${prefix}-DESIGN.md`);
-  try {
-    writeTextFile(
-      compactDesignPath,
+      "text/markdown",
+      `${prefix}-design-language.md`,
+    ),
+    createArtifactFile(
+      outputDir,
+      `${prefix}-DESIGN.md`,
       DefaultDesignMdObserver.format(
         design as Parameters<typeof DefaultDesignMdObserver.format>[0],
       ),
-    );
-  } catch (error) {
-    design.warnings.push(
-      `artifact emission failed for ${prefix}-DESIGN.md: ${error instanceof Error ? error.message : "Unknown error"}`,
-    );
-  }
-
-  writeTextFile(
-    join(outputDir, `${prefix}-design-language.json`),
-    JSON.stringify(modeResult, null, 2),
-  );
-  writeTextFile(
-    join(outputDir, `${prefix}-stack-intel.json`),
-    JSON.stringify(design.stackIntel || {}, null, 2),
-  );
-  writeTextFile(
-    join(outputDir, `${prefix}-voice.json`),
-    JSON.stringify(design.voice || {}, null, 2),
-  );
-  writeTextFile(
-    join(outputDir, `${prefix}-visual-dna.json`),
-    JSON.stringify(
-      {
-        materialLanguage: design.materialLanguage || {},
-        imageryStyle: design.imageryStyle || {},
-        backgroundPatterns: design.backgroundPatterns || {},
-      },
-      null,
-      2,
+      "text/markdown",
+      `${prefix}-DESIGN.md`,
     ),
-  );
-  writeTextFile(
-    join(outputDir, `${prefix}-library.json`),
-    JSON.stringify(design.componentLibrary || {}, null, 2),
-  );
+    createArtifactFile(
+      outputDir,
+      `${prefix}-design-language.json`,
+      JSON.stringify(modeResult, null, 2),
+      "application/json",
+    ),
+    createArtifactFile(
+      outputDir,
+      `${prefix}-stack-intel.json`,
+      JSON.stringify(design.stackIntel || {}, null, 2),
+      "application/json",
+    ),
+    createArtifactFile(
+      outputDir,
+      `${prefix}-voice.json`,
+      JSON.stringify(design.voice || {}, null, 2),
+      "application/json",
+    ),
+    createArtifactFile(
+      outputDir,
+      `${prefix}-visual-dna.json`,
+      JSON.stringify(
+        {
+          materialLanguage: design.materialLanguage || {},
+          imageryStyle: design.imageryStyle || {},
+          backgroundPatterns: design.backgroundPatterns || {},
+        },
+        null,
+        2,
+      ),
+      "application/json",
+    ),
+    createArtifactFile(
+      outputDir,
+      `${prefix}-library.json`,
+      JSON.stringify(design.componentLibrary || {}, null, 2),
+      "application/json",
+    ),
+  ];
 
   if (opts.pages > 0 && Array.isArray(design.routes) && design.routes.length > 0) {
     const reconciliation = buildRouteReconciliation(design.routes);
-    writeTextFile(
-      join(outputDir, `${prefix}-tokens-shared.json`),
-      JSON.stringify(reconciliation.shared, null, 2),
+    files.push(
+      createArtifactFile(
+        outputDir,
+        `${prefix}-tokens-shared.json`,
+        JSON.stringify(reconciliation.shared, null, 2),
+        "application/json",
+      ),
     );
-    const routesDir = join(outputDir, `${prefix}-tokens-routes`);
-    ensureDir(routesDir);
     for (const route of reconciliation.perRoute) {
-      writeTextFile(
-        join(routesDir, `${route.slug}.json`),
-        JSON.stringify(route.tokens, null, 2),
+      files.push(
+        createArtifactFile(
+          outputDir,
+          `${prefix}-tokens-routes/${route.slug}.json`,
+          JSON.stringify(route.tokens, null, 2),
+          "application/json",
+        ),
       );
     }
-    writeTextFile(
-      join(outputDir, `${prefix}-routes-report.md`),
-      reconciliation.report,
+    files.push(
+      createArtifactFile(
+        outputDir,
+        `${prefix}-routes-report.md`,
+        reconciliation.report,
+        "text/markdown",
+      ),
     );
+  }
+
+  return files;
+}
+
+function toExtractionArtifactsPayload(
+  files: BuiltExtractionArtifactFile[],
+  outputDir: string,
+  mode: "memory" | "both",
+): ExtractionArtifactsPayload {
+  return {
+    mode,
+    outputDir,
+    files: files.map(({ warningLabel: _warningLabel, ...file }) => file),
+  };
+}
+
+function persistExtractionArtifacts(
+  design: DesignLanguageResult,
+  files: BuiltExtractionArtifactFile[],
+): void {
+  for (const file of files) {
+    ensureDir(dirname(file.absolutePath));
+    if (file.warningLabel) {
+      try {
+        writeTextFile(file.absolutePath, file.content);
+      } catch (error) {
+        design.warnings.push(
+          `artifact emission failed for ${file.warningLabel}: ${error instanceof Error ? error.message : "Unknown error"}`,
+        );
+      }
+      continue;
+    }
+
+    writeTextFile(file.absolutePath, file.content);
   }
 }
 
@@ -1508,11 +1693,38 @@ export function init(options: SdkInitInput = {}): FlyDesignClient {
     platforms: sdkConfig.extract.platforms,
     mode: sdkConfig.extract.mode as ExtractMode | undefined,
     ignore: sdkConfig.extract.ignore,
+    wsEndpoint: sdkConfig.extract.wsEndpoint,
+    browserArgs: sdkConfig.extract.browserArgs,
+    serverless: sdkConfig.extract.serverless,
+    artifactMode: sdkConfig.extract.artifactMode,
+    timeoutMs: sdkConfig.extract.timeoutMs,
+    profile: sdkConfig.extract.profile,
+    features: sdkConfig.extract.features,
   };
   const cache = new Map<string, DesignLanguageResult>();
   const version = "1.0.6";
   const runMethod = createSdkMethodRunner(version, sdkConfig);
   const aiProvider = resolveAiProvider(sdkConfig.ai);
+
+  function buildExtractCacheKey(
+    url: string,
+    extractOptions: ExtractDesignLanguageOptions,
+  ): string {
+    return JSON.stringify([url, mergeExtractOptions(defaults, extractOptions)]);
+  }
+
+  function withCachedDesignMeta(
+    design: DesignLanguageResult,
+    cached: boolean,
+  ): DesignLanguageResult {
+    return {
+      ...design,
+      meta: {
+        ...design.meta,
+        cached,
+      },
+    };
+  }
 
   async function ensureDesign(
     input: string | DesignLanguageResult | ModeExtractResult,
@@ -1531,13 +1743,16 @@ export function init(options: SdkInitInput = {}): FlyDesignClient {
       }
       return input;
     }
-    const key = JSON.stringify([input, mergeExtractOptions(defaults, extractOptions)]);
+    const key = buildExtractCacheKey(input, extractOptions);
     if (defaults.cache && cache.has(key)) {
-      return cache.get(key) as DesignLanguageResult;
+      return withCachedDesignMeta(cache.get(key) as DesignLanguageResult, true);
     }
-    const design = await extractDesignLanguage(
-      input,
-      mergeExtractOptions(defaults, extractOptions),
+    const design = withCachedDesignMeta(
+      await extractDesignLanguage(
+        input,
+        mergeExtractOptions(defaults, extractOptions),
+      ),
+      false,
     );
     if (defaults.cache) cache.set(key, design);
     return design;
@@ -1643,15 +1858,17 @@ export function init(options: SdkInitInput = {}): FlyDesignClient {
   async function buildAiInsightsResult(
     design: DesignLanguageResult,
     options: AiInsightsExtractOptions = {},
+    fallbackRequested = false,
   ): Promise<BrandAiInsightsResult> {
     const payload = buildBrandInsightInput(design, options.benchmark);
-    if (options.ai) {
+    const execution = resolveAiExecution(sdkConfig.ai, options.ai, fallbackRequested);
+    if (execution.requested && execution.mode === "inline") {
       ensureValue(aiProvider, {
         code: "provider_unavailable",
         source: "sdk.ai.brandInsights",
         message: "AI provider is not configured.",
       });
-      return generateAiBrandInsights(aiProvider, payload);
+      return generateAiBrandInsights(aiProvider, payload, execution);
     }
     return buildDeterministicBrandInsights(payload);
   }
@@ -1660,11 +1877,11 @@ export function init(options: SdkInitInput = {}): FlyDesignClient {
     design: DesignLanguageResult,
     options: AiInsightsExtractOptions = {},
   ): Promise<CombinedAiMethodsResult> {
-    const resolvedOptions: AiInsightsExtractOptions = {
-      ...options,
-      ai: typeof options.ai === "boolean" ? options.ai : Boolean(aiProvider),
-    };
-    const insights = await buildAiInsightsResult(design, resolvedOptions);
+    const insights = await buildAiInsightsResult(
+      design,
+      options,
+      Boolean(aiProvider),
+    );
     return {
       suggestEnhancements: toVisualSuggestionsFromInsights(insights),
       extractAiInsights: insights,
@@ -1676,16 +1893,51 @@ export function init(options: SdkInitInput = {}): FlyDesignClient {
 
   return {
     async extract(url: string, extractOptions: ExtractDesignLanguageOptions = {}) {
+      const effectiveExtractOptions = mergeExtractOptions(defaults, extractOptions);
+      const artifactDelivery = resolveArtifactDelivery({
+        artifactMode: effectiveExtractOptions.artifactMode,
+        emitFiles: effectiveExtractOptions.emitFiles,
+      });
+      const outputDir = effectiveExtractOptions.outputDir || ".flydesign";
+      const pages =
+        typeof effectiveExtractOptions.pages === "number"
+          ? effectiveExtractOptions.pages
+          : 0;
+      const mode = effectiveExtractOptions.mode || "standard";
+      const cacheKey = buildExtractCacheKey(url, extractOptions);
+      const cachedDesign = defaults.cache ? cache.get(cacheKey) : undefined;
+      const requestRuntime = cachedDesign?.meta.runtime || {
+        ...resolveBrowserRuntimePlan({
+          browserArgs: [
+            ...(effectiveExtractOptions.browserArgs || []),
+            "--disable-dev-shm-usage",
+          ],
+          wsEndpoint: effectiveExtractOptions.wsEndpoint,
+          timeoutMs: effectiveExtractOptions.timeoutMs,
+          serverless: effectiveExtractOptions.serverless,
+          headless: true,
+        }).metadata,
+        artifactMode: artifactDelivery.artifactMode,
+        profile: effectiveExtractOptions.profile,
+      };
+      const requestArtifacts = toExtractionArtifactMetadata(artifactDelivery, {
+        outputDir,
+      });
+
       return runMethod(
         "extract",
         "sdk.extract",
         async () => {
           const design = await ensureDesign(url, extractOptions);
           if (extractOptions.aiInsights) {
+            const aiRequest =
+              typeof extractOptions.aiInsights === "object"
+                ? extractOptions.aiInsights.ai
+                : undefined;
             const insights = await buildAiInsightsResult(design, {
-              ...extractOptions,
-              ai: Boolean(aiProvider),
-            });
+              benchmark: undefined,
+              ai: aiRequest,
+            }, Boolean(aiProvider));
             const requestedAreas =
               typeof extractOptions.aiInsights === "object"
                 ? extractOptions.aiInsights.areas || []
@@ -1712,33 +1964,45 @@ export function init(options: SdkInitInput = {}): FlyDesignClient {
                       : [],
                   };
           }
-          const mode = extractOptions.mode || defaults.mode || "standard";
           const modeResult = toModeExtractResult(
             design,
             mode,
           ) as DesignLanguageResult | ModeExtractResult;
-          const shouldEmit =
-            typeof extractOptions.emitFiles === "boolean"
-              ? extractOptions.emitFiles
-              : defaults.emitFiles !== false;
-          if (shouldEmit) {
-            persistExtractionArtifacts(design, modeResult, {
-              outputDir:
-                typeof extractOptions.outputDir === "string"
-                  ? extractOptions.outputDir
-                  : defaults.outputDir || ".flydesign",
-              mode,
-              pages:
-                typeof extractOptions.pages === "number"
-                  ? extractOptions.pages
-                  : typeof defaults.pages === "number"
-                    ? defaults.pages
-                    : 0,
-            });
+          const artifactFiles = buildExtractionArtifacts(design, modeResult, {
+            outputDir,
+            pages,
+          });
+          const artifactMetadata = toExtractionArtifactMetadata(artifactDelivery, {
+            outputDir,
+            fileCount: artifactFiles.length,
+          });
+          design.meta.artifacts = artifactMetadata;
+          modeResult.meta.artifacts = artifactMetadata;
+          if (artifactDelivery.writeToDisk) {
+            persistExtractionArtifacts(design, artifactFiles);
+          }
+          if (
+            artifactDelivery.captureInMemory &&
+            (artifactDelivery.artifactMode === "memory" ||
+              artifactDelivery.artifactMode === "both")
+          ) {
+            const artifacts = toExtractionArtifactsPayload(
+              artifactFiles,
+              outputDir,
+              artifactDelivery.artifactMode,
+            );
+            design.artifacts = artifacts;
+            modeResult.artifacts = artifacts;
           }
           return modeResult;
         },
         { code: "crawl_failed", message: "extract failed" },
+        {
+          input: url,
+          runtime: requestRuntime,
+          artifacts: requestArtifacts,
+          cached: Boolean(cachedDesign),
+        },
       );
     },
 
@@ -1868,7 +2132,7 @@ export function init(options: SdkInitInput = {}): FlyDesignClient {
 
     async suggestEnhancements(
       input: string | DesignLanguageResult | ModeExtractResult,
-      options: { benchmark?: unknown; ai?: boolean } = {},
+      options: SuggestEnhancementsOptions = {},
     ) {
       return runMethod(
         "suggestEnhancements",
@@ -1883,13 +2147,14 @@ export function init(options: SdkInitInput = {}): FlyDesignClient {
             messagingArchitecture: design.messagingArchitecture,
             benchmark: options.benchmark,
           };
-          if (options.ai) {
+          const execution = resolveAiExecution(sdkConfig.ai, options.ai);
+          if (execution.requested && execution.mode === "inline") {
             ensureValue(aiProvider, {
               code: "provider_unavailable",
               source: "sdk.ai.suggestions",
               message: "AI provider is not configured.",
             });
-            return generateAiSuggestions(aiProvider, payload);
+            return generateAiSuggestions(aiProvider, payload, execution);
           }
           return buildDeterministicSuggestions(payload);
         },
@@ -1903,24 +2168,25 @@ export function init(options: SdkInitInput = {}): FlyDesignClient {
         | DesignLanguageResult
         | ModeExtractResult
         | { brief?: string },
-      options: { benchmark?: unknown; ai?: boolean } = {},
+      options: GenerateBrandContentOptions = {},
     ) {
       return runMethod(
         "generateBrandContent",
         "sdk.ai.content",
         async () => {
+          const execution = resolveAiExecution(sdkConfig.ai, options.ai);
           if (typeof input === "object" && !("meta" in input) && !isModeExtractResult(input)) {
             const payload = {
               brief: (input as { brief?: string }).brief,
               benchmark: options.benchmark,
             };
-            if (options.ai) {
+            if (execution.requested && execution.mode === "inline") {
               ensureValue(aiProvider, {
                 code: "provider_unavailable",
                 source: "sdk.ai.content",
                 message: "AI provider is not configured.",
               });
-              return generateAiBrandContent(aiProvider, payload);
+              return generateAiBrandContent(aiProvider, payload, execution);
             }
             return buildDeterministicBrandContent(payload);
           }
@@ -1934,13 +2200,13 @@ export function init(options: SdkInitInput = {}): FlyDesignClient {
             brandIdentity: design.brandIdentity,
             benchmark: options.benchmark,
           };
-          if (options.ai) {
+          if (execution.requested && execution.mode === "inline") {
             ensureValue(aiProvider, {
               code: "provider_unavailable",
               source: "sdk.ai.content",
               message: "AI provider is not configured.",
             });
-            return generateAiBrandContent(aiProvider, payload);
+            return generateAiBrandContent(aiProvider, payload, execution);
           }
           return buildDeterministicBrandContent(payload);
         },

@@ -1,5 +1,10 @@
 import chromium from "@sparticuz/chromium-min";
 import { chromium as playwrightChromium } from "playwright-core";
+import type {
+  BrowserRuntimeMetadata,
+  BrowserRuntimeMode,
+  BrowserRuntimeTarget,
+} from "../sdk/runtime";
 
 // Override via CHROMIUM_PACK_URL env var to use a self-hosted or CDN-cached binary.
 const _arch = process.arch === "arm64" ? "arm64" : "x64";
@@ -12,6 +17,28 @@ interface LaunchChromiumOptions {
   args?: string[];
   maxLaunchAttempts?: number;
   channel?: string;
+  timeoutMs?: number;
+  serverless?: boolean;
+}
+
+interface ResolveBrowserRuntimePlanOptions {
+  browserArgs?: string[];
+  wsEndpoint?: string;
+  timeoutMs?: number;
+  serverless?: boolean;
+  headless?: boolean;
+  maxLaunchAttempts?: number;
+  channel?: string;
+  platform?: NodeJS.Platform;
+}
+
+export interface BrowserRuntimePlan {
+  metadata: BrowserRuntimeMetadata;
+  launchOptions?: LaunchChromiumOptions;
+  connectOptions?: {
+    wsEndpoint: string;
+    timeout: number;
+  };
 }
 
 function sleep(ms: number): Promise<void> {
@@ -26,17 +53,83 @@ function isRetryableSpawnError(error: unknown): boolean {
 
 const IS_MAC = process.platform === "darwin";
 
+function normalizeTimeoutMs(timeoutMs?: number): number {
+  return typeof timeoutMs === "number" && timeoutMs > 0 ? timeoutMs : 30_000;
+}
+
+function resolveLocalBrowserTarget(
+  serverless: boolean | undefined,
+  platform: NodeJS.Platform,
+): BrowserRuntimeTarget {
+  const shouldUseBundledChromium =
+    typeof serverless === "boolean" ? serverless : platform !== "darwin";
+  return shouldUseBundledChromium && platform !== "darwin"
+    ? "serverless-chromium"
+    : "playwright";
+}
+
+export function resolveBrowserRuntimePlan(
+  options: ResolveBrowserRuntimePlanOptions = {},
+): BrowserRuntimePlan {
+  const timeoutMs = normalizeTimeoutMs(options.timeoutMs);
+  const wsEndpoint = options.wsEndpoint?.trim();
+  const browserMode: BrowserRuntimeMode = wsEndpoint ? "remote" : "local";
+
+  if (browserMode === "remote") {
+    const remoteWsEndpoint = wsEndpoint as string;
+    return {
+      metadata: {
+        browserMode,
+        browserTarget: "remote-cdp",
+        timeoutMs,
+        serverless: options.serverless,
+        wsEndpoint: remoteWsEndpoint,
+        browserArgs: [],
+      },
+      connectOptions: {
+        wsEndpoint: remoteWsEndpoint,
+        timeout: timeoutMs,
+      },
+    };
+  }
+
+  const platform = options.platform ?? process.platform;
+  const browserTarget = resolveLocalBrowserTarget(options.serverless, platform);
+  const browserArgs = options.browserArgs ?? [];
+  const shouldUseBundledChromium = browserTarget === "serverless-chromium";
+
+  return {
+    metadata: {
+      browserMode,
+      browserTarget,
+      timeoutMs,
+      serverless: options.serverless,
+      browserArgs,
+    },
+    launchOptions: {
+      headless: options.headless,
+      args: browserArgs,
+      maxLaunchAttempts: options.maxLaunchAttempts,
+      channel: options.channel,
+      timeoutMs,
+      serverless: shouldUseBundledChromium,
+    },
+  };
+}
+
 export async function launchChromium(options: LaunchChromiumOptions = {}) {
   const maxAttempts = Math.max(1, options.maxLaunchAttempts ?? 3);
+  const shouldUseBundledChromium =
+    typeof options.serverless === "boolean" ? options.serverless : !IS_MAC;
 
   // On macOS the @sparticuz/chromium binary is a Linux ELF — it cannot run.
   // Fall back to the Playwright-managed Chromium for local development.
-  const executablePath = IS_MAC
-    ? undefined
-    : await chromium.executablePath(CHROMIUM_PACK_URL);
-  const args = IS_MAC
-    ? (options.args ?? [])
-    : [...(Array.isArray(chromium.args) ? chromium.args : []), ...(options.args ?? [])];
+  const bundledExecutablePath = shouldUseBundledChromium && !IS_MAC
+    ? await chromium.executablePath(CHROMIUM_PACK_URL)
+    : undefined;
+  const args = shouldUseBundledChromium && !IS_MAC
+    ? [...(Array.isArray(chromium.args) ? chromium.args : []), ...(options.args ?? [])]
+    : (options.args ?? []);
 
   let lastError: unknown;
 
@@ -44,8 +137,9 @@ export async function launchChromium(options: LaunchChromiumOptions = {}) {
     try {
       return await playwrightChromium.launch({
         headless: options.headless ?? true,
-        ...(executablePath && { executablePath }),
+        ...(bundledExecutablePath && { executablePath: bundledExecutablePath }),
         args,
+        timeout: normalizeTimeoutMs(options.timeoutMs),
         ...(options.channel && { channel: options.channel }),
       });
     } catch (error) {

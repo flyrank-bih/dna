@@ -1,4 +1,5 @@
 import { type BrandAiProvider } from "./ai.provider";
+import { type AiRuntimeOptions } from "./ai.types";
 import { type BrandAiInsightsResult } from "./brand-insights";
 
 interface SuggestionInput {
@@ -63,6 +64,7 @@ export function buildDeterministicSuggestions(
 export async function generateAiSuggestions(
   provider: BrandAiProvider,
   input: SuggestionInput,
+  runtime?: AiRuntimeOptions,
 ): Promise<VisualSuggestionResult> {
   const response = await provider.generateJson<VisualSuggestionResult>({
     systemPrompt:
@@ -72,7 +74,7 @@ export async function generateAiSuggestions(
       null,
       2,
     )}`,
-  });
+  }, runtime);
   return response.data;
 }
 

@@ -78,14 +78,31 @@ interface FlyDesignInitOptions {
   screenshot?: boolean;     // alias of screenshots
   outputDir?: string;       // default: ".flydesign"
   emitFiles?: boolean;      // default: true (write md/json artifacts)
+  artifactMode?: "disk" | "memory" | "both";
   pages?: number;           // crawl N internal pages for reconciliation
   responsive?: boolean;     // capture multiple breakpoints
   interact?: boolean;       // auto-interaction pass
   deepInteract?: boolean;   // alias of interact
   platforms?: ("web" | "ios" | "android" | "flutter" | "wordpress" | "all")[];
   mode?: ExtractMode;       // default extract mode
+  profile?: "default" | "local" | "serverless" | "remote" | string;
+  wsEndpoint?: string;      // connect to a remote Playwright/CDP browser
+  browserArgs?: string[];   // extra Chromium args for local launch
+  serverless?: boolean;     // prefer bundled Sparticuz Chromium on Linux/serverless
+  timeoutMs?: number;       // browser launch/connect timeout, default: 30000
+  features?: {
+    responsive?: boolean;
+    dark?: boolean;
+    screenshots?: boolean;
+    assetHeavy?: boolean;
+  };
   aiInsights?: boolean | {
     areas?: ("layout" | "palette" | "typography" | "voice" | "brand-scaling")[];
+    ai?: {
+      mode?: "inline" | "deferred" | "off";
+      fetch?: typeof fetch;
+      maxRetries?: number;
+    };
   };
   ignore?: string[];
 }
@@ -104,6 +121,164 @@ const result = await dl.extract("https://flyrank.com", {
   outputDir: ".flydesign",
   emitFiles: true,
 });
+```
+
+Advanced `init()` configuration also supports grouped config:
+
+```ts
+const dl = init({
+  profile: "serverless",
+  crawl: {
+    pages: 2,
+    responsive: false,
+  },
+  artifacts: {
+    outputDir: ".flydesign",
+    artifactMode: "memory",
+    emitFiles: false,
+  },
+  profiles: {
+    serverless: {
+      timeoutMs: 20_000,
+      features: {
+        assetHeavy: false,
+      },
+    },
+  },
+  ai: {
+    enabled: true,
+    provider: "openai",
+    apiKey: process.env.OPENAI_API_KEY,
+    mode: "deferred",
+    maxRetries: 2,
+  },
+});
+```
+
+## Runtime Profiles
+
+Profiles let you set browser/runtime defaults once and reuse them across calls.
+
+Built-in profiles:
+
+| Profile | Built-in defaults | Typical use |
+|---|---|---|
+| `default` | no extra overrides | existing behavior |
+| `local` | `serverless: false` | local development with Playwright-managed Chromium |
+| `serverless` | `serverless: true`, `emitFiles: false` | Lambda/serverless workers |
+| `remote` | `emitFiles: false` | Browserless/remote Playwright connections |
+
+Precedence is deterministic:
+
+1. `profile` defaults
+2. `init(...)` values, including `crawl` / `artifacts`
+3. per-call `extract(url, options)`
+
+You can also add custom named profiles:
+
+```ts
+const dl = init({
+  profile: "ci",
+  profiles: {
+    ci: {
+      timeoutMs: 45_000,
+      browserArgs: ["--disable-dev-shm-usage"],
+      artifactMode: "memory",
+      features: {
+        screenshots: false,
+        assetHeavy: false,
+      },
+    },
+  },
+});
+```
+
+## Browser Runtime Options
+
+These options are available both at `init(...)` time and per `extract(...)` call:
+
+| Option | What it does |
+|---|---|
+| `profile` | selects a built-in or custom runtime profile |
+| `wsEndpoint` | switches execution to a remote Playwright/CDP browser |
+| `browserArgs` | passes extra launch args to local Chromium runs |
+| `serverless` | prefers bundled Sparticuz Chromium on Linux/serverless targets |
+| `timeoutMs` | controls browser launch/connect timeout |
+| `artifactMode` | controls disk vs in-memory artifact delivery |
+| `features.responsive` | enables or skips responsive capture work |
+| `features.dark` | enables or skips dark-mode crawl work |
+| `features.screenshots` | enables or skips screenshot-heavy work |
+| `features.assetHeavy` | enables or skips expensive asset-heavy passes |
+
+Runtime details are exposed on successful responses in `result.meta.runtime`, and mode/design results also preserve runtime metadata in `result.data.meta.runtime`.
+
+Notes:
+
+- `wsEndpoint` changes browser mode to remote and uses `browserTarget: "remote-cdp"`.
+- `browserArgs` only affect local launches.
+- `serverless: true` is mainly for Linux/serverless deployments. On macOS local development, the SDK falls back to the Playwright-managed browser because the bundled Sparticuz binary is Linux-only.
+
+## Runtime Examples
+
+### Local Chromium
+
+```ts
+const dl = init({
+  profile: "local",
+  browserArgs: ["--disable-dev-shm-usage"],
+  timeoutMs: 45_000,
+});
+
+const result = await dl.extract("https://stripe.com", {
+  mode: "overview",
+});
+```
+
+### Bundled Serverless Chromium
+
+```ts
+const dl = init({
+  profile: "serverless",
+  artifactMode: "memory",
+  emitFiles: false,
+  timeoutMs: 20_000,
+  features: {
+    responsive: false,
+    dark: false,
+    screenshots: false,
+    assetHeavy: false,
+  },
+});
+
+const result = await dl.extract("https://stripe.com", {
+  mode: "design-language",
+});
+
+if (result.ok) {
+  console.log(result.meta.runtime);
+  console.log(result.data.artifacts?.files.length);
+}
+```
+
+### Remote Browser Execution
+
+```ts
+const dl = init({
+  profile: "remote",
+  wsEndpoint: process.env.PLAYWRIGHT_WS_ENDPOINT,
+  artifactMode: "both",
+  outputDir: ".flydesign/remote",
+  timeoutMs: 25_000,
+});
+
+const result = await dl.extract("https://stripe.com", {
+  mode: "stack",
+});
+
+if (result.ok) {
+  console.log(result.meta.runtime?.browserMode);   // "remote"
+  console.log(result.meta.runtime?.browserTarget); // "remote-cdp"
+}
 ```
 
 ## Extract Modes
@@ -153,7 +328,25 @@ const result = await dl.extract("https://stripe.com", {
 
 ## Output Artifacts
 
-When `emitFiles` is enabled (default), extraction writes files into `outputDir`:
+Artifact delivery keeps the legacy file-writing behavior by default:
+
+- default: `emitFiles: true` with no `artifactMode` writes artifacts to disk only
+- `artifactMode: "disk"` always writes files to disk
+- `artifactMode: "memory"` returns artifact contents in the extraction response
+- `artifactMode: "both"` writes files to disk and returns in-memory artifact contents
+
+Effective behavior:
+
+| `artifactMode` | `emitFiles` | Result |
+|---|---|---|
+| omitted | `true` / omitted | disk only |
+| omitted | `false` | no artifacts written or returned |
+| `"disk"` | any | disk only |
+| `"memory"` | `false` / omitted | memory only |
+| `"memory"` | `true` | promoted to `"both"` |
+| `"both"` | any | disk + memory |
+
+When disk writing is enabled, extraction writes files into `outputDir`:
 
 - `<site>-design-language.md`
 - `<site>-DESIGN.md`
@@ -174,6 +367,32 @@ Disable file emission:
 ```ts
 const dl = init({ emitFiles: false });
 const inMemory = await dl.extract("https://stripe.com", { emitFiles: false });
+```
+
+Return artifacts in memory instead:
+
+```ts
+const dl = init({
+  artifactMode: "memory",
+  emitFiles: false,
+});
+
+const result = await dl.extract("https://stripe.com");
+
+if (result.ok) {
+  console.log(result.data.artifacts?.mode); // "memory"
+  console.log(result.data.artifacts?.files[0]?.relativePath);
+  console.log(result.meta.artifacts);
+}
+```
+
+Write to disk and keep a copy in memory:
+
+```ts
+const result = await init({
+  artifactMode: "both",
+  outputDir: ".flydesign/artifacts",
+}).extract("https://stripe.com");
 ```
 
 ## Core API
@@ -412,6 +631,51 @@ const suggestions = await dl.suggestEnhancements("https://stripe.com", {
 ```
 
 Without an AI provider, the SDK still returns deterministic non-AI suggestions.
+
+Runtime AI controls:
+
+- `ai.mode: "inline"` calls the configured provider immediately
+- `ai.mode: "deferred"` keeps the API deterministic and skips provider execution
+- `ai.mode: "off"` disables provider execution and returns deterministic fallbacks
+- `ai.fetch` injects a custom `fetch` implementation
+- `ai.maxRetries` controls adapter retry behavior
+
+Configure them globally:
+
+```ts
+const dl = init({
+  ai: {
+    enabled: true,
+    provider: "openai",
+    apiKey: process.env.OPENAI_API_KEY,
+    model: "gpt-5-mini",
+    mode: "inline",
+    fetch: fetch,
+    maxRetries: 3,
+  },
+});
+```
+
+Or override per call:
+
+```ts
+const insights = await dl.extractAiInsights("https://stripe.com", {
+  ai: {
+    mode: "deferred",
+    maxRetries: 1,
+  },
+});
+
+const enrichedExtract = await dl.extract("https://stripe.com", {
+  aiInsights: {
+    areas: ["layout", "palette"],
+    ai: {
+      mode: "inline",
+      maxRetries: 2,
+    },
+  },
+});
+```
 
 ### 7) Asset analysis
 
