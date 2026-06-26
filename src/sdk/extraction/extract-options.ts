@@ -37,6 +37,7 @@ export interface ExtractFeatureFlags {
   dark?: boolean;
   screenshots?: boolean;
   assetHeavy?: boolean;
+  colorThief?: boolean;
 }
 
 export type ExtractFeatureFlagName = keyof ExtractFeatureFlags;
@@ -103,6 +104,7 @@ export function resolveExtractFeatureGates(
       legacyScreenshots,
     ),
     assetHeavy: resolveExtractFeatureFlag(options.features, "assetHeavy", true),
+    colorThief: resolveExtractFeatureFlag(options.features, "colorThief", false),
   };
 }
 
