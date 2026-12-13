@@ -86,7 +86,7 @@ interface FlyDesignInitOptions {
   platforms?: ("web" | "ios" | "android" | "flutter" | "wordpress" | "all")[];
   mode?: ExtractMode;       // default extract mode
   profile?: "default" | "local" | "serverless" | "remote" | string;
-  wsEndpoint?: string;      // connect to a remote Playwright/CDP browser
+  wsEndpoint?: string;      // connect to a running Chromium browser over CDP
   browserArgs?: string[];   // extra Chromium args for local launch
   serverless?: boolean;     // prefer bundled Sparticuz Chromium on Linux/serverless
   timeoutMs?: number;       // browser launch/connect timeout, default: 30000
@@ -166,7 +166,7 @@ Built-in profiles:
 | `default` | no extra overrides | existing behavior |
 | `local` | `serverless: false` | local development with Playwright-managed Chromium |
 | `serverless` | `serverless: true`, `emitFiles: false` | Lambda/serverless workers |
-| `remote` | `emitFiles: false` | Browserless/remote Playwright connections |
+| `remote` | `emitFiles: false` | Externally managed Chromium over CDP |
 
 Precedence is deterministic:
 
@@ -200,7 +200,7 @@ These options are available both at `init(...)` time and per `extract(...)` call
 | Option | What it does |
 |---|---|
 | `profile` | selects a built-in or custom runtime profile |
-| `wsEndpoint` | switches execution to a remote Playwright/CDP browser |
+| `wsEndpoint` | uses a browser-level Chromium CDP endpoint |
 | `browserArgs` | passes extra launch args to local Chromium runs |
 | `serverless` | prefers bundled Sparticuz Chromium on Linux/serverless targets |
 | `timeoutMs` | controls browser launch/connect timeout |
@@ -262,24 +262,43 @@ if (result.ok) {
 
 ### Remote Browser Execution
 
+Set `BROWSER_CDP_URL` to the browser-level CDP endpoint for a running
+Chromium browser. Use its complete `ws://` or `wss://` URL, including any
+path or query parameters. A local browser can also use an HTTP discovery
+address such as `http://127.0.0.1:9222`. URLs from Playwright's
+`chromium.launchServer()` use the Playwright protocol and are intended for
+`chromium.connect()`.
+
+For an externally managed browser, use the equivalent connection URL
+from your provider. A [Cloudbrowser virtual browser](https://cloudbrowser.tv/virtual-browser#virtual-browser-automation)
+is one example that provides a browser-level CDP URL.
+
 ```ts
+import { init } from "@flyrank/dna";
+
+const cdpEndpoint = process.env.BROWSER_CDP_URL?.trim();
+if (!cdpEndpoint) {
+  throw new Error("Set BROWSER_CDP_URL to a Chromium CDP endpoint");
+}
+
 const dl = init({
   profile: "remote",
-  wsEndpoint: process.env.PLAYWRIGHT_WS_ENDPOINT,
-  artifactMode: "both",
-  outputDir: ".flydesign/remote",
+  wsEndpoint: cdpEndpoint,
+  artifactMode: "memory",
+  emitFiles: false,
   timeoutMs: 25_000,
 });
 
-const result = await dl.extract("https://stripe.com", {
-  mode: "stack",
-});
-
+const result = await dl.extract("https://example.com/", { mode: "stack" });
 if (result.ok) {
   console.log(result.meta.runtime?.browserMode);   // "remote"
   console.log(result.meta.runtime?.browserTarget); // "remote-cdp"
 }
 ```
+
+Keep credential-bearing endpoints in a secret store and log only the
+runtime fields you need. Each extraction creates a fresh context. The
+SDK disconnects after extraction while the external browser stays running.
 
 ## Extract Modes
 
